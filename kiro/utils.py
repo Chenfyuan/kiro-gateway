@@ -27,7 +27,7 @@ and other common utilities.
 import hashlib
 import json
 import uuid
-from typing import TYPE_CHECKING, List, Dict, Any
+from typing import TYPE_CHECKING, List, Dict, Any, Optional, Tuple
 
 from loguru import logger
 
@@ -161,6 +161,157 @@ def generate_conversation_id(messages: List[Dict[str, Any]] = None) -> str:
     
     # Return first 16 chars for readability (still 64 bits of entropy)
     return hash_digest[:16]
+
+
+# ==================================================================================================
+# Conversation cache affinity
+# ==================================================================================================
+
+# Client-supplied ids longer than this are not trusted as session identities.
+_MAX_SESSION_ID_LENGTH = 256
+
+# Placeholder values that would collapse unrelated conversations onto one cache key.
+_PLACEHOLDER_SESSION_IDS = frozenset({
+    "user", "test", "test_user", "testuser", "anonymous",
+    "none", "null", "unknown", "default", "guest",
+})
+
+# Namespace for deriving deterministic UUIDs from (caller, session) pairs.
+_CONVERSATION_NAMESPACE = uuid.UUID("6f1d3c2a-8b4e-4f5a-9c7d-2e1b0a9f8c34")
+
+
+def _usable_session_id(value: Any) -> Optional[str]:
+    """Return the stripped value if it looks like a real session id, else None."""
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if not candidate or len(candidate) > _MAX_SESSION_ID_LENGTH:
+        return None
+    if candidate.lower() in _PLACEHOLDER_SESSION_IDS:
+        return None
+    if any(ord(ch) < 0x20 for ch in candidate):
+        return None
+    return candidate
+
+
+def _extract_client_session_id(request: Any) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Find a client-provided conversation identity on the request.
+
+    Priority:
+      1. prompt_cache_key                       (Codex / OpenAI explicit cache key)
+      2. metadata["session_id"]
+      3. metadata["user_id"] parsed as JSON -> "session_id"   (Claude Code)
+      4. metadata["user_id"] as a plain string
+      5. user                                   (OpenAI `user` field)
+
+    Claude Code's device_id / account_uuid are ignored on purpose: they are
+    device-scoped, so keying on them would merge every conversation on a machine.
+
+    Returns:
+        (session_id, source_label) or (None, None)
+    """
+    candidates: List[Tuple[Any, str]] = [(getattr(request, "prompt_cache_key", None), "prompt_cache_key")]
+
+    metadata = getattr(request, "metadata", None)
+    if isinstance(metadata, dict):
+        candidates.append((metadata.get("session_id"), "metadata.session_id"))
+        raw_user_id = metadata.get("user_id")
+        if isinstance(raw_user_id, str):
+            try:
+                parsed = json.loads(raw_user_id)
+            except (ValueError, TypeError):
+                parsed = None
+            if isinstance(parsed, dict):
+                candidates.append((parsed.get("session_id"), "metadata.user_id.session_id"))
+            elif not raw_user_id.lstrip().startswith(("{", "[")):
+                candidates.append((raw_user_id, "metadata.user_id"))
+
+    candidates.append((getattr(request, "user", None), "user"))
+
+    for value, source in candidates:
+        usable = _usable_session_id(value)
+        if usable:
+            return usable, source
+    return None, None
+
+
+def _message_field(msg: Any, name: str) -> Any:
+    if isinstance(msg, dict):
+        return msg.get(name)
+    return getattr(msg, name, None)
+
+
+def _stable_dump(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+
+    def _default(obj: Any) -> Any:
+        dump = getattr(obj, "model_dump", None)
+        return dump() if callable(dump) else str(obj)
+
+    try:
+        return json.dumps(content, sort_keys=True, ensure_ascii=False, default=_default)
+    except (TypeError, ValueError):
+        return str(content)
+
+
+def _first_message_fingerprint(messages: Any) -> Optional[str]:
+    """
+    Hash the first non-empty user message.
+
+    Only the first message is used so the key stays the same while the
+    conversation grows. The last message must never be part of the key.
+    """
+    if not messages:
+        return None
+    for msg in messages:
+        if _message_field(msg, "role") != "user":
+            continue
+        content = _message_field(msg, "content")
+        if not content:
+            continue
+        return hashlib.sha256(_stable_dump(content).encode("utf-8")).hexdigest()
+    return None
+
+
+def resolve_conversation_id(
+    request_data: Any,
+    caller_user_id: str = "",
+) -> Tuple[str, str]:
+    """
+    Return the conversationId to send upstream, plus a log-safe source label.
+
+    Kiro caches a byte-identical request prefix keyed by conversationId, so a
+    stable id per client session lets follow-up turns hit that cache. The
+    result is always a UUID: deterministic (uuid5) when an identity is found,
+    random otherwise. The calling gateway user is mixed into the key so two
+    users never share an upstream conversation, even with identical first
+    messages or colliding client session ids.
+
+    Args:
+        request_data: Parsed Anthropic or OpenAI request model
+        caller_user_id: Gateway user id from caller_identity (may be empty)
+
+    Returns:
+        (conversation_id, source) where source is one of the extractor labels,
+        "first_message", "random" or "disabled"
+    """
+    from kiro.config import CONVERSATION_CACHE_AFFINITY
+
+    if not CONVERSATION_CACHE_AFFINITY:
+        return str(uuid.uuid4()), "disabled"
+
+    session_id, source = _extract_client_session_id(request_data)
+    if session_id is None:
+        session_id = _first_message_fingerprint(getattr(request_data, "messages", None))
+        source = "first_message" if session_id else None
+
+    if session_id is None:
+        return str(uuid.uuid4()), "random"
+
+    key = f"{caller_user_id or ''}\x1f{source}\x1f{session_id}"
+    return str(uuid.uuid5(_CONVERSATION_NAMESPACE, key)), source
 
 
 def generate_tool_call_id() -> str:

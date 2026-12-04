@@ -354,6 +354,18 @@ TOOL_DESCRIPTION_MAX_LENGTH: int = int(os.getenv("TOOL_DESCRIPTION_MAX_LENGTH", 
 # Truncation Recovery Settings
 # ==================================================================================================
 
+# Conversation cache affinity
+# Kiro applies an implicit server-side prefix cache keyed by
+# conversationState.conversationId. Reusing one id across the turns of a client
+# session makes follow-up turns much cheaper (upstream measured ~1/8-1/10 Credits);
+# a fresh random id per request (legacy behavior) bills every turn at full price.
+# When enabled, the id is derived from the client session identity
+# (Claude Code metadata.user_id -> session_id, metadata.session_id, Codex
+# prompt_cache_key, OpenAI `user`), otherwise from the first user message, and is
+# always namespaced by the calling gateway user so different users never share one.
+# Default: true
+CONVERSATION_CACHE_AFFINITY: bool = os.getenv("CONVERSATION_CACHE_AFFINITY", "true").lower() in ("true", "1", "yes")
+
 # Enable automatic truncation recovery (synthetic message injection)
 # When enabled, gateway will inject synthetic messages ONLY when truncation is detected:
 # - For tool calls: synthetic tool_result with error message
