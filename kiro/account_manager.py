@@ -58,6 +58,7 @@ from kiro.config import (
     ACCOUNT_CACHE_TTL,
     ACCOUNT_QUOTA_THRESHOLD,
     ACCOUNT_LOAD_BALANCE_MODE,
+    SESSION_ACCOUNT_AFFINITY,
     STATE_SAVE_INTERVAL_SECONDS,
     HEALTH_CHECK_INTERVAL_SECONDS,
     FALLBACK_MODELS,
@@ -94,6 +95,20 @@ def _is_runtime_endpoint(auth_manager: KiroAuthManager) -> bool:
         False
     """
     return "://runtime." in auth_manager.api_host
+
+
+def _rendezvous_order(key: str, account_ids: List[str]) -> List[str]:
+    """
+    Order accounts by rendezvous (highest-random-weight) hash for one key.
+
+    The same key always yields the same order, different keys spread evenly,
+    and adding or removing an account only moves the keys whose top choice was
+    that account (plain `hash % n` would reshuffle almost every session).
+    """
+    def _score(account_id: str) -> bytes:
+        return hashlib.sha256(f"{key}\x1f{account_id}".encode("utf-8")).digest()
+
+    return sorted(account_ids, key=_score, reverse=True)
 
 
 def _format_duration(seconds: float) -> str:
@@ -877,7 +892,12 @@ class AccountManager:
             return False
         return (account.current_usage or 0) / account.usage_limit >= self._quota_threshold
 
-    async def get_next_account(self, model: str, exclude_accounts: Optional[set] = None) -> Optional[Account]:
+    async def get_next_account(
+        self,
+        model: str,
+        exclude_accounts: Optional[set] = None,
+        affinity_key: Optional[str] = None,
+    ) -> Optional[Account]:
         """
         Get next available account for model (Circuit Breaker + Sticky).
         
@@ -891,6 +911,10 @@ class AccountManager:
         Args:
             model: Model name (will be normalized)
             exclude_accounts: Set of account IDs to exclude (already tried in current failover loop)
+            affinity_key: Stable conversation identity. When given (and
+                SESSION_ACCOUNT_AFFINITY is on) accounts are tried in this
+                session's own rendezvous-hash order instead of from the global
+                index, so every turn of one conversation prefers the same account.
         
         Returns:
             Account object or None if no accounts available
@@ -939,11 +963,18 @@ class AccountManager:
             # Multi-account logic: GLOBAL sticky with quota-aware scheduling
             normalized_model = normalize_model_name(model)
 
-            # ALWAYS start from GLOBAL index (one current account for ALL models)
-            start_index = self._current_account_index
-
-            # ALWAYS iterate over ALL accounts
+            # Candidate order. Every account is still considered; only the order changes.
             all_account_ids = list(self._accounts.keys())
+            if affinity_key and SESSION_ACCOUNT_AFFINITY:
+                # Session affinity: this conversation's own preference order
+                candidate_ids = _rendezvous_order(affinity_key, all_account_ids)
+            else:
+                # Start from GLOBAL index (one current account for ALL models)
+                start_index = self._current_account_index
+                candidate_ids = [
+                    all_account_ids[(start_index + i) % len(all_account_ids)]
+                    for i in range(len(all_account_ids))
+                ]
 
             # Why accounts were passed over in the first pass: when nothing is left we say so (see the fallback warning below).
             skipped = {"tried": 0, "disabled": 0, "circuit_open": 0, "quota": 0, "init_failed": 0}
@@ -951,9 +982,7 @@ class AccountManager:
             # Two-pass selection: first pass skips quota-exhausted accounts,
             # second pass allows them as fallback
             for allow_quota_exhausted in (False, True):
-                for i in range(len(all_account_ids)):
-                    current_index = (start_index + i) % len(all_account_ids)
-                    account_id = all_account_ids[current_index]
+                for account_id in candidate_ids:
                     account = self._accounts[account_id]
 
                     # Skip accounts already tried in current failover loop

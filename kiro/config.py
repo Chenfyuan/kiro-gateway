@@ -654,6 +654,18 @@ ACCOUNT_QUOTA_THRESHOLD: float = float(os.getenv("ACCOUNT_QUOTA_THRESHOLD", "0.9
 # - "round_robin": rotate to the next account after each successful request
 ACCOUNT_LOAD_BALANCE_MODE: str = os.getenv("ACCOUNT_LOAD_BALANCE_MODE", "sticky").lower()
 
+# Session-to-account affinity
+# Kiro's prefix cache (see CONVERSATION_CACHE_AFFINITY) is held per account, so a
+# conversation only gets cheap follow-up turns if every turn lands on the same
+# account. When enabled, requests that carry a stable conversation identity pick
+# their account by rendezvous hashing on that identity instead of the global
+# sticky / round_robin index: one session always prefers the same account, and
+# many sessions still spread evenly across all accounts. Disabled, over-quota and
+# circuit-open accounts are skipped exactly as before, so failover is unchanged.
+# Requests without a stable identity keep using ACCOUNT_LOAD_BALANCE_MODE.
+# Default: true
+SESSION_ACCOUNT_AFFINITY: bool = os.getenv("SESSION_ACCOUNT_AFFINITY", "true").lower() in ("true", "1", "yes")
+
 # ==================================================================================================
 # State Persistence Settings
 # ==================================================================================================

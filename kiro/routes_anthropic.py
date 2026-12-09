@@ -399,12 +399,23 @@ async def messages(
             except Exception as log_err:  # logging must never mask the real error
                 logger.warning(f"Failed to log failed request: {log_err}")
         
+        # Stable per client session so Kiro's server-side prefix cache can hit.
+        # Resolved once: it is the same for every failover attempt.
+        conversation_id, conversation_source = resolve_conversation_id(
+            request_data, caller_of(request)["user_id"]
+        )
+        # The prefix cache lives on one account, so a session with a stable id
+        # also prefers one account (see SESSION_ACCOUNT_AFFINITY).
+        affinity_key = conversation_id if conversation_source not in ("random", "disabled") else None
+        logger.debug(f"conversationId source={conversation_source}")
+
         for attempt in range(MAX_ATTEMPTS):
             # Get next available account (excluding already tried)
             trace.before_selection()
             account = await account_manager.get_next_account(
                 request_data.model,
-                exclude_accounts=tried_accounts
+                exclude_accounts=tried_accounts,
+                affinity_key=affinity_key,
             )
             trace.selected(account.id if account else None)
             
@@ -450,12 +461,6 @@ async def messages(
             auth_manager = account.auth_manager
             model_cache = account.model_cache
             model_resolver = account.model_resolver
-            
-            # Stable per client session so Kiro's server-side prefix cache can hit
-            conversation_id, conversation_source = resolve_conversation_id(
-                request_data, caller_of(request)["user_id"]
-            )
-            logger.debug(f"conversationId source={conversation_source}")
             
             # Build payload for Kiro
             # profileArn is required by runtime.kiro.dev for all auth types

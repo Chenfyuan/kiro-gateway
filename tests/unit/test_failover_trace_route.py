@@ -43,7 +43,7 @@ class FakeManager:
         self.report_failure = AsyncMock()
         self.report_success = AsyncMock()
 
-    async def get_next_account(self, model, exclude_accounts=None):
+    async def get_next_account(self, model, exclude_accounts=None, affinity_key=None):
         for account in self.accounts:
             if not exclude_accounts or account.id not in exclude_accounts:
                 return account
