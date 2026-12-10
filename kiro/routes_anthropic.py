@@ -59,6 +59,7 @@ from kiro.utils import resolve_conversation_id
 from kiro.tokenizer import estimate_request_tokens
 from kiro.config import WEB_SEARCH_ENABLED
 from kiro.mcp_tools import handle_native_web_search
+from kiro.model_allowlist import is_model_allowed, rejection_message
 
 # Import debug_logger
 try:
@@ -190,6 +191,17 @@ async def messages(
 
     # Wall-clock start for request_logs.duration_ms.
     _req_start_time = _time.time()
+
+    # Model allowlist: refuse before any account is picked or anything goes upstream
+    if not is_model_allowed(request_data.model):
+        logger.warning(f"Rejected disallowed model on /v1/messages: {request_data.model}")
+        return JSONResponse(
+            status_code=400,
+            content={"type": "error", "error": {
+                "type": "invalid_request_error",
+                "message": rejection_message(request_data.model),
+            }},
+        )
 
     if anthropic_version:
         logger.debug(f"Anthropic-Version header: {anthropic_version}")

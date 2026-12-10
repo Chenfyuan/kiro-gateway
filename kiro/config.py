@@ -281,6 +281,19 @@ MODEL_ALIASES: Dict[str, str] = {
 # Default: ["auto"] to show only "auto-kiro" alias
 HIDDEN_FROM_LIST: List[str] = ["auto"]
 
+# Model allowlist
+# Comma-separated model IDs. When set, only these models are listed by /v1/models
+# and accepted by /v1/messages and /v1/chat/completions; any other model is
+# rejected with 400 before an account is picked or anything is sent upstream.
+# Names are compared after normalize_model_name() and case-insensitively, so
+# "claude-opus-5-5", "claude-opus-5.5[1m]" and "Claude-Opus-5.5" all count as
+# claude-opus-5.5.
+# Empty (default): no restriction.
+# Example: ALLOWED_MODELS=claude-opus-5.5,claude-sonnet-5.5,claude-haiku-5.5
+ALLOWED_MODELS: List[str] = [
+    m.strip() for m in os.getenv("ALLOWED_MODELS", "").split(",") if m.strip()
+]
+
 # ==================================================================================================
 # Fallback Models Configuration (DNS Failure Recovery)
 # ==================================================================================================
@@ -305,6 +318,10 @@ FALLBACK_MODELS: List[Dict[str, str]] = [
     {"modelId": "claude-opus-5"},
     {"modelId": "claude-sonnet-5"},
     {"modelId": "claude-fable-5"},
+    # Claude 5.5 系列：2026-12-09 在 dev 上直接调用验证可用（opus/sonnet/haiku 均 200）
+    {"modelId": "claude-opus-5.5"},
+    {"modelId": "claude-sonnet-5.5"},
+    {"modelId": "claude-haiku-5.5"},
     # OpenAI GPT 5.6 系列：2026-10-22 向上游 ListAvailableModels 实测返回（1M 上下文，
     # rateMultiplier sol=4.4 / terra=2.2 / luna=0.6）。runtime.kiro.dev 端点不提供
     # ListAvailableModels，网关只能用这份静态清单，不加这里 /v1/models 就不会列出它们

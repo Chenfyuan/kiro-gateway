@@ -58,6 +58,7 @@ from kiro.http_client import KiroHttpClient
 from kiro.utils import resolve_conversation_id
 from kiro.config import WEB_SEARCH_ENABLED
 from kiro.mcp_tools import handle_native_web_search
+from kiro.model_allowlist import is_model_allowed, filter_model_list, rejection_message
 
 # Import debug_logger
 try:
@@ -161,6 +162,9 @@ async def get_models(request: Request):
         account = request.app.state.account_manager.get_first_account()
         available_model_ids = account.model_resolver.get_available_models()
     
+    # Only show what users are allowed to call (ALLOWED_MODELS)
+    available_model_ids = filter_model_list(available_model_ids)
+
     # Build OpenAI-compatible model list
     openai_models = [
         OpenAIModel(
@@ -195,6 +199,19 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
     """
     logger.info(f"Request to /v1/chat/completions (model={request_data.model}, stream={request_data.stream})")
     _req_start_time = _time.time()
+
+    # Model allowlist: refuse before any account is picked or anything goes upstream
+    if not is_model_allowed(request_data.model):
+        logger.warning(f"Rejected disallowed model on /v1/chat/completions: {request_data.model}")
+        return JSONResponse(
+            status_code=400,
+            content={"error": {
+                "message": rejection_message(request_data.model),
+                "type": "invalid_request_error",
+                "param": "model",
+                "code": "model_not_found",
+            }},
+        )
     
     # Note: prepare_new_request() and log_request_body() are now called by DebugLoggerMiddleware
     # This ensures debug logging works even for requests that fail Pydantic validation (422 errors)
